@@ -61,6 +61,7 @@
 #include "core/string_ref.h"
 #include "core/typeid_cast.h"
 #include "core/types.h"
+#include "cpp/sync_point.h"
 #include "exprs/expr_zonemap_filter.h"
 #include "exprs/function/array/function_array_index.h"
 #include "exprs/vexpr.h"
@@ -796,6 +797,7 @@ Status SegmentIterator::_get_row_ranges_by_keys() {
     }
 
     DorisVector<RowRange> seek_ranges;
+    bool ordered = true;
     for (const auto& key_range : _opts.key_ranges) {
         rowid_t lower_rowid = 0;
         rowid_t upper_rowid = num_rows();
@@ -813,19 +815,46 @@ Status SegmentIterator::_get_row_ranges_by_keys() {
         }
         DCHECK_LE(lower_rowid, upper_rowid);
         // A seek that lands between existing keys contributes no rows.
-        if (lower_rowid < upper_rowid) {
-            seek_ranges.emplace_back(lower_rowid, upper_rowid);
+        if (lower_rowid >= upper_rowid) {
+            continue;
         }
+        const RowRange range(lower_rowid, upper_rowid);
+        if (!seek_ranges.empty()) {
+            auto& last = seek_ranges.back();
+            // Merge adjacent hits as they arrive: [0, 1), [1, 2), ... needs only one interval.
+            // A hit starting before the tail may also overlap earlier fragments, so sort below.
+            ordered &= last.from() <= range.from();
+            RowRange merged;
+            if (RowRange::range_union(last, range, &merged)) {
+                last = merged;
+                continue;
+            }
+        }
+        seek_ranges.push_back(range);
     }
-    // A compound prefix seek can leave a gap per leading key, e.g. [0, 1), [2, 3), ...
-    // Sort once instead of copying every accumulated interval for each new seek.
-    std::ranges::sort(seek_ranges, {}, &RowRange::from);
-    RowRanges result_ranges;
+    TEST_SYNC_POINT_CALLBACK("SegmentIterator::key_seek_ranges", seek_ranges.size(),
+                             seek_ranges.capacity());
+    // Out-of-order hits can bridge two fragments, e.g. [0, 2), [4, 6), [2, 4).
+    // Sort once and compact in place instead of duplicating the fragmented union.
+    if (!ordered) {
+        std::ranges::sort(seek_ranges, {}, &RowRange::from);
+        size_t last = 0;
+        for (size_t i = 1; i < seek_ranges.size(); ++i) {
+            RowRange merged;
+            if (RowRange::range_union(seek_ranges[last], seek_ranges[i], &merged)) {
+                seek_ranges[last] = merged;
+            } else {
+                seek_ranges[++last] = seek_ranges[i];
+            }
+        }
+        seek_ranges.resize(last + 1);
+    }
+    roaring::Roaring seek_bitmap;
     for (const auto& range : seek_ranges) {
-        result_ranges.add(range);
+        seek_bitmap.addRange(range.from(), range.to());
     }
     size_t pre_size = _row_bitmap.cardinality();
-    _row_bitmap &= RowRanges::ranges_to_roaring(result_ranges);
+    _row_bitmap &= seek_bitmap;
     _opts.stats->rows_key_range_filtered += (pre_size - _row_bitmap.cardinality());
 
     return Status::OK();

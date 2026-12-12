@@ -19,11 +19,13 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
 #include <list>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -42,6 +44,7 @@
 #include "core/data_type/primitive_type.h"
 #include "core/field.h"
 #include "core/string_ref.h"
+#include "cpp/sync_point.h"
 #include "exec/operator/olap_scan_operator.h"
 #include "exec/pipeline/dependency.h"
 #include "exec/scan/olap_scanner.h"
@@ -80,6 +83,7 @@
 #include "testutil/mock/mock_runtime_state.h"
 #include "testutil/scoped_temp_dir.h"
 #include "testutil/test_config.h"
+#include "util/defer_op.h"
 #include "util/string_util.h"
 #include "util/uid_util.h"
 
@@ -143,6 +147,12 @@ protected:
         UniqueRowsetIdGenerator ids(UniqueId::gen_uid());
         return Segment::open(fs, path, 100, 0, ids.next_id(), _schema, io::FileReaderOptions {},
                              &_segment);
+    }
+
+    Status init_abc_key(RowCursor& key, int id) {
+        return key.init_scan_key(
+                _schema, {Field::create_field<TYPE_VARCHAR>("abc" + std::to_string(10000000 + id) +
+                                                            (id % 2 ? "other" : "tail"))});
     }
 
     Status scan(StorageReadOptions& options, std::vector<int32_t>& ids,
@@ -345,7 +355,9 @@ TEST_P(SegmentIteratorShortKeyPrefixLegacyPlanTest, ReadCapturedSourceThroughSca
     }
     auto in = make_in(0, std::move(in_values));
     auto k2 = make_in(1, {Field::create_field<TYPE_INT>(0)});
-    auto id = make_in(2, {Field::create_field<TYPE_INT>(0), Field::create_field<TYPE_INT>(1024)});
+    // In prefix cases, only the prefix may reject the zzz row (id 2047).
+    auto id = make_in(2, {Field::create_field<TYPE_INT>(0), Field::create_field<TYPE_INT>(1024),
+                          Field::create_field<TYPE_INT>(2047)});
     VExprContextSPtrs contexts {in, k2, id};
     if (with_prefix) {
         contexts.push_back(prefix_context);
@@ -547,27 +559,62 @@ TEST_F(SegmentIteratorShortKeyPrefixTest, TypedPrefixRangeFiltersRowsAndRetainsF
               << full_stats.compressed_bytes_read << std::endl;
 }
 
+TEST_F(SegmentIteratorShortKeyPrefixTest, CoalescesAdjacentSeeksBeforeMaterializingBitmap) {
+    ASSERT_TRUE(build_segment().ok());
+    constexpr int first = 1024;
+    constexpr int count = 512;
+    OlapReaderStatistics stats;
+    StorageReadOptions options(stats);
+    std::vector<RowCursor> points(count);
+    for (int i = 0; i < count; ++i) {
+        ASSERT_TRUE(init_abc_key(points[i], first + i).ok());
+        options.key_ranges.emplace_back(&points[i], true, &points[i], true);
+    }
+
+    auto* sync_point = SyncPoint::get_instance();
+    const bool was_enabled = sync_point->get_enable();
+    sync_point->enable_processing();
+    Defer restore_processing {[sync_point, was_enabled] {
+        if (!was_enabled) {
+            sync_point->disable_processing();
+        }
+    }};
+    size_t intervals = 0;
+    size_t capacity = 0;
+    SyncPoint::CallbackGuard guard;
+    sync_point->set_call_back(
+            "SegmentIterator::key_seek_ranges",
+            [&](auto&& args) {
+                intervals = try_any_cast<size_t>(args[0]);
+                capacity = try_any_cast<size_t>(args[1]);
+            },
+            &guard);
+
+    std::vector<int32_t> rows, expected(count);
+    std::iota(expected.begin(), expected.end(), first);
+    ASSERT_TRUE(scan(options, rows).ok());
+    EXPECT_EQ(intervals, 1);
+    EXPECT_LT(capacity, points.size());
+    EXPECT_EQ(rows, expected);
+    EXPECT_EQ(stats.rows_key_range_filtered, 4096 - count);
+}
+
 TEST_F(SegmentIteratorShortKeyPrefixTest, UnionsDisjointAndOverlappingSeeks) {
     ASSERT_TRUE(build_segment().ok());
     constexpr int first = 1024;
     constexpr int last = 2048;
-    auto init_key = [&](RowCursor& key, int id) {
-        return key.init_scan_key(
-                _schema, {Field::create_field<TYPE_VARCHAR>("abc" + std::to_string(10000000 + id) +
-                                                            (id % 2 ? "other" : "tail"))});
-    };
     OlapReaderStatistics stats;
     StorageReadOptions options(stats);
     std::vector<RowCursor> points((last - first) / 2);
     for (int i = static_cast<int>(points.size()) - 1; i >= 0; --i) {
-        ASSERT_TRUE(init_key(points[i], first + 2 * i).ok());
+        ASSERT_TRUE(init_abc_key(points[i], first + 2 * i).ok());
         options.key_ranges.emplace_back(&points[i], true, &points[i], true);
     }
     // Reverse-ordered alternating points, a duplicate, and [first+1, first+4)
     // exercise both adjacency and overlap. The half-open interval on first+4 is empty.
     RowCursor lower, upper;
-    ASSERT_TRUE(init_key(lower, first + 1).ok());
-    ASSERT_TRUE(init_key(upper, first + 4).ok());
+    ASSERT_TRUE(init_abc_key(lower, first + 1).ok());
+    ASSERT_TRUE(init_abc_key(upper, first + 4).ok());
     options.key_ranges.emplace_back(&points.front(), true, &points.front(), true);
     options.key_ranges.emplace_back(&lower, true, &upper, false);
     options.key_ranges.emplace_back(&upper, true, &upper, false);
